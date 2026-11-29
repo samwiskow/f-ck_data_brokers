@@ -8,6 +8,7 @@ import json
 import os
 import re
 import ssl
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -696,6 +697,142 @@ class Case(unittest.TestCase):
         self.assertEqual(again, self.state)
         self.assertEqual(fdb.status(again)['by_state'], {'sent, waiting': 1})
         self.assertEqual([p.name for p in Path(self.folder.name).iterdir() if p.is_file()], ['state.json'])
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX file permissions')
+    def test_private_files_work_with_different_umasks(self):
+        self.person()
+        for mask in (0o000, 0o022, 0o077, 0o777):
+            parent = Path(self.folder.name, str(mask))
+            home = parent / 'profile'
+            with self.subTest(mask=oct(mask)), mock.patch.dict(os.environ, FDB_HOME=str(home)):
+                old = os.umask(mask)
+                try:
+                    draft = Path(fdb.prepare(self.state, 1)[0]['draft'])
+                    send = Path(fdb.write_send_page(self.state))
+                    forms = Path(fdb.write_forms_page(self.state))
+                    fdb.save(self.state)
+                finally:
+                    after = os.umask(old)
+                self.assertEqual(after, mask)
+                for folder in (parent, home, home / 'outbox'):
+                    self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o700)
+                for file in (home / 'state.json', draft, send, forms):
+                    self.assertEqual(stat.S_IMODE(file.stat().st_mode), 0o600)
+                self.assertEqual(fdb.load(), self.state)
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX file permissions')
+    def test_opening_an_old_profile_protects_untouched_drafts(self):
+        home = Path(self.folder.name, '.fuck_data_brokers')
+        os.environ['FDB_HOME'] = str(home)
+        self.sent_request()
+        fdb.save(self.state)
+        box = home / 'outbox'
+        files = [home / 'state.json', home / 'state.tmp', Path(fdb.write_send_page(self.state)),
+                 Path(fdb.write_forms_page(self.state)), *box.glob('*.eml')]
+        (home / 'state.tmp').write_bytes(b'old partial save')
+        before = {file: file.read_bytes() for file in files}
+        for file in files:
+            file.chmod(0o644)
+        for folder in (home, box):
+            folder.chmod(0o755)
+
+        with mock.patch.dict(os.environ, FDB_HOME=''), mock.patch.object(Path, 'home', return_value=home.parent):
+            self.assertEqual(fdb.load(), self.state)
+        for folder in (home, box):
+            self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o700)
+        for file, contents in before.items():
+            self.assertEqual(stat.S_IMODE(file.stat().st_mode), 0o600)
+            self.assertEqual(file.read_bytes(), contents)
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX file permissions')
+    def test_a_custom_profile_leaves_existing_directory_permissions_alone(self):
+        home = Path(self.folder.name)
+        other = home / 'notes'
+        other.touch()
+        other.chmod(0o644)
+        home.chmod(0o755)
+        self.person()
+        draft = Path(fdb.prepare(self.state, 1)[0]['draft'])
+        box = draft.parent
+        draft.chmod(0o644)
+        box.chmod(0o755)
+        fdb.save(self.state)
+        self.assertEqual(fdb.load(), self.state)
+        self.assertEqual(stat.S_IMODE(home.stat().st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE(box.stat().st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE(draft.stat().st_mode), 0o600)
+        home.chmod(0o775)
+        with self.assertRaises(PermissionError):
+            fdb.save({'new': 'state'})
+        self.assertEqual(stat.S_IMODE(home.stat().st_mode), 0o775)
+        self.assertEqual(stat.S_IMODE(other.stat().st_mode), 0o644)
+        self.assertEqual(json.loads((home / 'state.json').read_bytes()), self.state)
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX file permissions')
+    def test_a_custom_directory_with_conflicting_files_is_left_alone(self):
+        home = Path(self.folder.name)
+        box = home / 'outbox'
+        box.mkdir()
+        box.chmod(0o755)
+        page = box / 'send.html'
+        page.write_bytes(b'unrelated')
+        page.chmod(0o644)
+        with self.assertRaises(PermissionError):
+            fdb.load()
+        self.assertEqual(stat.S_IMODE(box.stat().st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE(page.stat().st_mode), 0o644)
+        self.assertEqual(page.read_bytes(), b'unrelated')
+        state = home / 'state.json'
+        state.write_bytes(b'{"another": "program"}')
+        state.chmod(0o644)
+        with self.assertRaises(PermissionError):
+            fdb.load()
+        self.assertEqual(stat.S_IMODE(state.stat().st_mode), 0o644)
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX file permissions')
+    def test_opening_a_profile_leaves_link_targets_alone(self):
+        home = Path(self.folder.name)
+        fdb.save(self.state)
+        other = home / 'notes'
+        other.write_bytes(b'keep me')
+        other.chmod(0o644)
+        box = home / 'outbox'
+        box.mkdir()
+        page = box / 'send.html'
+        for link in (os.symlink, os.link):
+            with self.subTest(link=link.__name__):
+                link(other, page)
+                with self.assertRaises(OSError):
+                    fdb.load()
+                self.assertEqual(stat.S_IMODE(other.stat().st_mode), 0o644)
+                self.assertEqual(other.read_bytes(), b'keep me')
+                page.unlink()
+        box.rmdir()
+        target = home / 'other'
+        target.mkdir()
+        target.chmod(0o755)
+        box.symlink_to(target)
+        with self.assertRaises(OSError):
+            fdb.load()
+        self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o755)
+
+    def test_failed_save_preserves_state_and_removes_the_temporary_file(self):
+        self.person()
+        fdb.save(self.state)
+        home = Path(self.folder.name)
+        before = (home / 'state.json').read_bytes()
+
+        def fail(temp, destination):
+            self.assertEqual(Path(temp).parent, home)
+            self.assertEqual(json.loads(Path(temp).read_bytes()), {'new': 'state'})
+            if os.name == 'posix':
+                self.assertEqual(stat.S_IMODE(Path(temp).stat().st_mode), 0o600)
+            raise PermissionError('replacement failed')
+
+        with mock.patch.object(os, 'replace', fail), self.assertRaises(PermissionError):
+            fdb.save({'new': 'state'})
+        self.assertEqual((home / 'state.json').read_bytes(), before)
+        self.assertEqual(list(home.iterdir()), [home / 'state.json'])
 
     def test_an_ai_can_run_the_whole_thing_over_mcp(self):
         def rpc(method, params=None, ident=1):

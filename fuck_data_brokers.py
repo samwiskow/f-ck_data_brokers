@@ -35,7 +35,9 @@ import re
 import secrets
 import smtplib
 import ssl
+import stat
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -109,28 +111,87 @@ NOTICE_DAYS = 7
 # ---------------------------------------------------------------- storage
 
 
-def home():
-    path = Path(os.environ.get('FDB_HOME') or Path.home() / '.fuck_data_brokers')
-    path.mkdir(parents=True, exist_ok=True)
+def private_directory(path, keep_existing_mode=False):
+    if os.name != 'posix':
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+    if not path.parent.exists():
+        private_directory(path.parent, keep_existing_mode=True)
+    try:
+        path.mkdir(mode=0o700)
+    except FileExistsError:
+        info = path.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+            raise PermissionError(f'Use a directory you own at {path}, without a symbolic link.')
+        if keep_existing_mode:
+            if info.st_mode & 0o022:
+                raise PermissionError(f'Use a profile directory only you can write to: {path}')
+            return path
+    path.chmod(0o700)
     return path
 
 
+def home():
+    override = os.environ.get('FDB_HOME')
+    if override:
+        return private_directory(Path(override), keep_existing_mode=True)
+    return private_directory(Path.home() / '.fuck_data_brokers')
+
+
+def existing_file_mode(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return 0
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid():
+        raise PermissionError(f'Use a regular file you own with no other links at {path}')
+    return info.st_mode
+
+
 def load():
-    file = home() / 'state.json'
-    if not file.exists():
-        return {'profile': None, 'brokers': {}, 'requests': {}}
-    return json.loads(file.read_text(encoding='utf-8'))
+    folder = home()
+    file = folder / 'state.json'
+    empty = {'profile': None, 'brokers': {}, 'requests': {}}
+    if os.name != 'posix':
+        return json.loads(file.read_text(encoding='utf-8')) if file.exists() else empty
+
+    mode = existing_file_mode(file)
+    state = json.loads(file.read_text(encoding='utf-8')) if mode else empty
+    temp, box = folder / 'state.tmp', folder / 'outbox'
+    custom = bool(os.environ.get('FDB_HOME'))
+    if custom and (not isinstance(state, dict) or not set(empty).issubset(state)):
+        raise PermissionError(f'The state file in {folder} does not contain a broker profile.')
+    if custom and not mode and (os.path.lexists(temp) or os.path.lexists(box)):
+        raise PermissionError(f'Use an empty profile directory or restore its state.json: {folder}')
+    if mode & 0o077:
+        file.chmod(mode & 0o600)
+    files = [temp]
+    if os.path.lexists(box):
+        files.extend(draft for draft in private_directory(box, keep_existing_mode=custom).iterdir()
+                     if draft.name in ('send.html', 'forms.html')
+                     or re.fullmatch(r'req-[0-9a-f]{8}-(?:request|reminder|final-notice|answer-[\w-]+)\.eml', draft.name))
+    for draft in files:
+        mode = existing_file_mode(draft)
+        if mode & 0o077:
+            draft.chmod(mode & 0o600)
+    return state
+
+
+def write_private(path, data):
+    temp = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+    try:
+        with temp:
+            if os.name == 'posix':
+                os.fchmod(temp.fileno(), 0o600)
+            temp.write(data)
+        os.replace(temp.name, path)
+    finally:
+        Path(temp.name).unlink(missing_ok=True)
+    return str(path)
 
 
 def save(state):
-    file = home() / 'state.json'
-    temp = file.with_suffix('.tmp')
-    temp.write_text(json.dumps(state, indent=1, ensure_ascii=False), encoding='utf-8')
-    os.replace(temp, file)
-    try:
-        os.chmod(file, 0o600)
-    except OSError:
-        pass
+    write_private(home() / 'state.json', json.dumps(state, indent=1, ensure_ascii=False).encode('utf-8'))
 
 
 def now():
@@ -538,13 +599,12 @@ PAGE = ('<!doctype html><meta charset="utf-8"><meta name="viewport" content="wid
 
 
 def outbox(name):
-    (home() / 'outbox').mkdir(exist_ok=True)
-    return home() / 'outbox' / name
+    return private_directory(home() / 'outbox', keep_existing_mode=bool(os.environ.get('FDB_HOME'))) / name
 
 
 def write_page(name, title, heading, intro, cards):
-    outbox(name).write_text(PAGE % (title, len(cards), heading, intro, ''.join(cards)) + COPY_SCRIPT, encoding='utf-8')
-    return str(outbox(name))
+    page = PAGE % (title, len(cards), heading, intro, ''.join(cards)) + COPY_SCRIPT
+    return write_private(outbox(name), page.encode('utf-8'))
 
 
 def make_email(profile, to, subject, body):
@@ -555,8 +615,7 @@ def make_email(profile, to, subject, body):
 
 
 def write_draft(profile, to, subject, body, ref, label):
-    outbox(ref + '-' + label + '.eml').write_bytes(bytes(make_email(profile, to, subject, body)))
-    return str(outbox(ref + '-' + label + '.eml'))
+    return write_private(outbox(ref + '-' + label + '.eml'), bytes(make_email(profile, to, subject, body)))
 
 
 def mailto(to, subject, body):
@@ -1407,4 +1466,7 @@ def main(argv=None):
 
 
 if __name__ == '__main__':
-    sys.exit(main() or 0)
+    try:
+        sys.exit(main() or 0)
+    except OSError as problem:
+        sys.exit(explain(problem))

@@ -234,6 +234,10 @@ It gets the request made properly, answered, chased and escalated. You have to t
 
 In one file, `state.json`, in a folder called `.fuck_data_brokers` in your home directory. Letters waiting to be sent are in `outbox` beside it. Nothing is uploaded anywhere. Delete the folder and it is gone.
 
+On macOS and Linux, the tool uses owner-only permissions for its default folder, new state files, letters and outbox pages. Opening an older profile also restricts access to its existing files.
+
+If you set `FDB_HOME` on macOS or Linux, use a folder for this tool under a parent you trust. The tool keeps the permissions on an existing custom folder and its existing outbox. Both must belong to you and must allow only you to write. Start a new profile in a folder without an existing `state.json`, `state.tmp` or `outbox`. On Windows, choose a folder with private Windows permissions.
+
 ## The broker list
 
 The list comes from official public registries, where companies have to register as data brokers:
