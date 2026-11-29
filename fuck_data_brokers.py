@@ -725,8 +725,10 @@ def send_all(state, limit=20, password=None):
     """Send what is waiting: follow-ups first, then first letters, up to the limit. Each one is recorded the moment
     the mail server accepts it and the record is saved, so stopping half way never sends anything twice."""
     profile = need_profile(state)
-    items, done = unsent(state), []
-    items = [i for i in items if i['label'] != 'request'] + [i for i in items if i['label'] == 'request'][:limit]
+    if limit <= 0:
+        return []
+    items = sorted(unsent(state), key=lambda item: item['label'] == 'request')[:limit]
+    done = []
 
     def accepted(item):
         if item['label'] == 'request':
@@ -996,11 +998,11 @@ def routine(state, limit=20, send=False, read=False):
     chased = chase(state)
     done['reminders_written'], done['complaints_ready'] = len(chased['reminders']), len(chased['complaints'])
     done['waiting_to_send'], done['send_page'], done['forms_page'] = len(unsent(state)), write_send_page(state), write_forms_page(state)
-    if send:
+    if send and limit > 0:
         if not os.environ.get('FDB_SMTP_PASS'):
             done['notes'].append('Nothing was sent: set FDB_SMTP_PASS to your app password to send on a schedule, or open the send page.')
         else:
-            done['sent'] = send_all(state, max(limit, 20))  # letters already waiting go out whatever today's limit for new ones
+            done['sent'] = send_all(state, limit)
             done['waiting_to_send'] = len(unsent(state))
     return done
 
@@ -1034,7 +1036,7 @@ TOOLS = [
     ('fdb_write_letters', 'Write deletion and opt-out letters for brokers not yet asked. Returns each letter and its draft file. Sends nothing. Each letter gives the broker the person\'s name, email address and city, and nothing else.', {'limit': 'How many (default 20)', 'match': 'Only brokers whose name contains this text'}, []),
     ('fdb_forms', 'For brokers that answered "use our form", or publish no email address: returns each broker\'s own form page and the exact values to enter. If you have a browser tool you may open the page and fill the fields while the person watches; the person completes any CAPTCHA and presses submit themselves. Enter only the values given. Never upload an identity document. Afterwards call fdb_mark_sent.', {'limit': 'How many (default 10)', 'match': 'Only brokers whose name contains this text'}, []),
     ('fdb_form_demands_id', 'Call this when a broker\'s form will not go through without a photo of the person\'s identity document. Never upload one. The request carries on by email, or the tool says where to complain.', {'ref': 'Request reference'}, ['ref']),
-    ('fdb_send', 'Send the written letters through the person\'s own free mailbox. Needs FDB_SMTP_PASS set to an app password. Ask the person before sending. Without it, give them the send page from fdb_write_letters.', {'limit': 'How many (default 20)'}, []),
+    ('fdb_send', 'Send the written letters through the person\'s own free mailbox. Needs FDB_SMTP_PASS set to an app password. Ask the person before sending. Without it, give them the send page from fdb_write_letters.', {'limit': 'Maximum emails to send, including follow-ups (default 20)'}, []),
     ('fdb_mark_sent', 'Record that the person sent these letters themselves.', {'refs': 'Comma-separated references, or "all"'}, ['refs']),
     ('fdb_check_inbox', 'Read the brokers\' replies from the person\'s own mailbox, the way a mail app does. It only looks: the inbox is opened read-only, messages are not marked as read, '
      'and only mail whose subject carries one of their references is read. A reply from the broker\'s own mail domain is read as fdb_read_reply would, and any answer is written, not sent; '
@@ -1093,9 +1095,10 @@ def call_tool(name, args):
         if any(item['answer'] for item in found):
             out.update(send_page=write_send_page(state), next='Answers are written, not sent. Show them to the person and ask before fdb_send.')
     elif name == 'fdb_send':
-        if not os.environ.get('FDB_SMTP_PASS'):
+        limit = int(str(args.get('limit', 20)))
+        if limit > 0 and not os.environ.get('FDB_SMTP_PASS'):
             raise Oops('Sending from here needs FDB_SMTP_PASS set to an app password, which only the person can create. Without it, give them the send page: ' + write_send_page(state))
-        out = {'sent': send_all(state, int(args.get('limit') or 20))}
+        out = {'sent': send_all(state, limit)}
     else:
         raise Oops('Unknown tool: ' + name)
     save(state)
@@ -1230,9 +1233,9 @@ def do_forms(state, limit=10):
 
 
 def do_send(state, limit=20):
-    password = None if os.environ.get('FDB_SMTP_PASS') or not smtp_host(need_profile(state)) else getpass.getpass('App password for ' + state['profile']['email'] + ' (not saved): ')
+    password = None if limit <= 0 or os.environ.get('FDB_SMTP_PASS') or not smtp_host(need_profile(state)) else getpass.getpass('App password for ' + state['profile']['email'] + ' (not saved): ')
     done = send_all(state, limit, password)
-    print(('Sent: ' + ', '.join(done) + '\nThe clock is running. They hate that.') if done else 'Nothing is waiting to be sent.')
+    print(('Sent: ' + ', '.join(done) + '\nThe clock is running. They hate that.') if done else 'No messages sent.')
 
 
 def do_reply(state, ref=None, file=None):
@@ -1324,14 +1327,14 @@ COMMANDS = [
     ('find', 'look through the broker list by name', [('text', dict(nargs='?', default=''))]),
     ('skip', 'never write to brokers whose name contains this text', [('text', {}), ('--undo', dict(action='store_true', help='stop skipping them'))]),
     ('noid', 'a form demanded your ID: carry the request on without it', [('ref', {})]),
-    ('send', 'send the drafts from your own mailbox', [('--limit', dict(type=int, default=20))]),
+    ('send', 'send the drafts from your own mailbox', [('--limit', dict(type=int, default=20, help='maximum emails to send, including follow-ups (default 20)'))]),
     ('forms', 'brokers with no email: their form and your details, ready to paste', [('--limit', dict(type=int, default=10))]),
     ('update-list', '(maintainers) write the bundled brokers.json', [('file', dict(nargs='?', default=str(BUNDLED_LIST))), ('--from', dict(dest='files', action='append', default=[], metavar='KEY=FILE', help='a registry file downloaded by hand, for example or=oregon.csv'))]),
     ('sent', 'record that you sent drafts yourself', [('refs', dict(nargs='+', help='references, or "all"'))]),
     ('reply', 'read a broker reply and get your answer', [('ref', dict(nargs='?', help='the req-... reference; leave out if the reply contains it')), ('file', dict(nargs='?', help='file with the reply text; otherwise paste it'))]),
     ('chase', 'reminders and complaint routes', []), ('share', 'print what you taught it, with nothing about you in it, to post as an issue', []),
     ('teach', 'it misread a reply: tell it what a few words meant, and it reads the next one itself', [('kind', {}), ('phrase', {})]),
-    ('auto', 'the whole routine in one command; put it on a schedule', [('--limit', dict(type=int, default=20, help='how many new letters each run (default 20)')), ('--send', dict(action='store_true', help='also send, using the app password in FDB_SMTP_PASS')), ('--inbox', dict(action='store_true', help='also read replies from your mailbox, with the same app password'))]),
+    ('auto', 'the whole routine in one command; put it on a schedule', [('--limit', dict(type=int, default=20, help='maximum new letters to write and maximum total emails to send per run (default 20)')), ('--send', dict(action='store_true', help='also send, using the app password in FDB_SMTP_PASS')), ('--inbox', dict(action='store_true', help='also read replies from your mailbox, with the same app password'))]),
     ('inbox', 'read the brokers\' replies straight from your own mailbox; it only looks', []),
     ('status', 'where things stand', []), ('more', 'free official steps beyond brokers, for where you live', []), ('mcp', 'run as an MCP server for your AI', []),
 ]

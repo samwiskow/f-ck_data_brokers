@@ -98,6 +98,8 @@ python fuck_data_brokers.py auto
 
 It refreshes the broker list, writes the next 20 letters, writes reminders for brokers that are late, and rebuilds your send page. Run it as often as you like; it never writes to the same broker twice. Add `--send` and it also sends, using the app password in the `FDB_SMTP_PASS` environment variable.
 
+For example, `auto --send --limit 3` writes up to three new first letters and sends up to three emails in total. Both `auto --send` and `send` send follow-ups first and leave the rest in the queue. The default send limit is 20. A limit of zero sends nothing.
+
 Run it once a week and the whole list is covered in a few months without you thinking about it. On Linux or macOS, add a line to your crontab. On Windows, create a weekly task in Task Scheduler that runs the same command.
 
 ```

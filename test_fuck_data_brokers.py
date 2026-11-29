@@ -547,6 +547,47 @@ class Case(unittest.TestCase):
         self.assertEqual(len(again['messages']), 3, 'only the three that never went are sent')
         self.assertEqual({m['To'] for m in again['messages']} & {m['To'] for m in seen['messages']}, set())
 
+    def test_a_retry_sends_follow_ups_first_and_shares_the_limit_with_first_letters(self):
+        self.person()
+        letters = fdb.prepare(self.state, 6)
+        refs = [r['ref'] for r in letters]
+        addresses = [self.state['brokers'][r['broker']]['email'] for r in letters]
+        fdb.mark_sent(self.state, refs[:3])
+        for ref in refs[:3]:
+            fdb.read_reply(self.state, ref, 'Please send a copy of your passport.')
+        fdb.save(self.state)
+        with mock.patch.dict(os.environ, {'FDB_SMTP_HOST': 'smtp.example.com', 'FDB_SMTP_PASS': 'app-password-for-test'}):
+            first, server, no_wait = self.mail_server(fail_after=1)
+            with server, no_wait, self.assertRaisesRegex(fdb.Oops, '1 sent and recorded'):
+                fdb.send_all(self.state, 2)
+            self.assertEqual([m['To'] for m in first['messages']], addresses[:1])
+            retry, server, no_wait = self.mail_server()
+            with server, no_wait, contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(fdb.main(['send', '--limit', '1']), 0)
+            self.assertEqual([m['To'] for m in retry['messages']], addresses[1:2])
+            next_run, server, no_wait = self.mail_server()
+            with server, no_wait:
+                sent = fdb.call_tool('fdb_send', {'limit': '2'})['sent']
+            self.assertEqual(sent, [refs[2] + ' (answer-wants_id)', refs[3]])
+            self.assertEqual([m['To'] for m in next_run['messages']], addresses[2:4])
+        self.assertEqual([item['ref'] for item in fdb.unsent(fdb.load())], refs[4:])
+
+    def test_a_zero_or_negative_send_limit_leaves_the_queue_alone(self):
+        request = self.sent_request()
+        fdb.read_reply(self.state, request['ref'], 'Please send a copy of your passport.')
+        fdb.prepare(self.state, 1)
+        fdb.save(self.state)
+        waiting = fdb.unsent(self.state)
+        with mock.patch.dict(os.environ, {'FDB_SMTP_HOST': 'smtp.example.com'}), \
+                mock.patch.object(fdb.getpass, 'getpass') as prompt, mock.patch.object(fdb.smtplib, 'SMTP') as smtp:
+            for limit in (0, -1):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(fdb.main(['send', '--limit', str(limit)]), 0)
+                self.assertEqual(fdb.call_tool('fdb_send', {'limit': limit})['sent'], [])
+            prompt.assert_not_called()
+            smtp.assert_not_called()
+        self.assertEqual(fdb.unsent(fdb.load()), waiting)
+
     def test_answers_reminders_and_notices_wait_on_the_send_page_and_go_out_with_send(self):
         request = self.sent_request('california')
         ref = request['ref']
@@ -1050,17 +1091,20 @@ class Case(unittest.TestCase):
             self.assertEqual(fdb.routine(self.state, 0)['reminders_written'], 1)
             self.assertEqual(fdb.routine(self.state, 0)['reminders_written'], 0)
             # Asked to send with no password set: nothing goes out, and it says why.
-            quiet = fdb.routine(self.state, 0, send=True)
+            quiet = fdb.routine(self.state, 1, send=True)
             self.assertEqual(quiet['sent'], [])
             self.assertIn('Nothing was sent', quiet['notes'][-1])
-            # With the password set, it sends and records.
+            # The limit also applies to letters and reminders left from earlier runs.
             fdb.set_profile(self.state, 'Avery Exampleton', 'avery@gmail.com', 'Sampleville', 'CA', 'USA', 'california')
             seen, server, no_wait = self.mail_server()
             with server, no_wait, mock.patch.dict(os.environ, {'FDB_SMTP_PASS': 'app-password-for-test'}):
-                sent = fdb.routine(self.state, 0, send=True)
-            self.assertEqual(len(sent['sent']), len(seen['messages']))
-            self.assertGreater(len(seen['messages']), 0)
-            self.assertEqual(sent['waiting_to_send'], 0)
+                paused = fdb.routine(self.state, 0, send=True)
+                self.assertEqual(paused['sent'], [])
+                self.assertEqual(paused['waiting_to_send'], quiet['waiting_to_send'])
+                sent = fdb.routine(self.state, 2, send=True)
+            self.assertEqual(sent['sent'][0], ref + ' (reminder)')
+            self.assertEqual(len(seen['messages']), 2)
+            self.assertEqual(sent['waiting_to_send'], paused['waiting_to_send'] + sent['letters_written'] - 2)
             fdb.save(self.state)
             with contextlib.redirect_stdout(io.StringIO()) as shown:
                 self.assertEqual(fdb.main(['auto', '--limit', '2']), 0)
