@@ -208,6 +208,8 @@ python fuck_data_brokers.py letters --match "people"
 python fuck_data_brokers.py skip "advertising"
 ```
 
+If you already contacted a broker, `skip` pauses its pending mail, forms and reminders. Reload any open send or forms page after you skip. Close any draft already open in your mail app. Use `skip "advertising" --undo` to resume pending requests for those brokers.
+
 - **The law is on your side, up to a point.** In California, information a business collects to verify your request may be used only for that (Civil Code 1798.130(a)(7)). In the EU, the general rule that data is used only for the purpose it was given for applies here too (GDPR Article 5(1)(b)). Neither stops a dishonest company. Both give you something to complain about.
 
 If you want to be careful, start with the brokers most likely to have you, such as the people-search sites, and skip the rest.

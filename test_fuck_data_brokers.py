@@ -928,6 +928,119 @@ class Case(unittest.TestCase):
         with self.assertRaises(fdb.Oops):
             fdb.skip_brokers(self.state, '  ')
 
+    def test_skip_pauses_pending_mail_and_forms_until_undo(self):
+        self.person()
+        allowed, paused = fdb.prepare(self.state, 2)
+        ref = paused['ref']
+        fdb.mark_sent(self.state, [ref])
+        fdb.read_reply(self.state, ref, 'Please send a copy of your passport.')
+        fdb.read_reply(self.state, ref, 'We still need your passport.')
+        fdb.read_reply(self.state, ref, 'Please submit your request through our privacy portal.')
+        mail_page = Path(fdb.write_send_page(self.state))
+        form_page = Path(fdb.write_forms_page(self.state))
+        self.assertIn(ref, mail_page.read_text(encoding='utf-8'))
+        self.assertIn(ref, form_page.read_text(encoding='utf-8'))
+        name = self.state['brokers'][paused['broker']]['name']
+        fdb.save(self.state)
+        fdb.call_tool('fdb_skip_brokers', {'text': name})
+        self.assertNotIn(ref, mail_page.read_text(encoding='utf-8'))
+        self.assertIn(allowed['ref'], mail_page.read_text(encoding='utf-8'))
+        self.assertNotIn(ref, form_page.read_text(encoding='utf-8'))
+        self.assertEqual(fdb.call_tool('fdb_forms', {})['forms'], [])
+        with self.assertRaisesRegex(fdb.Oops, 'skipped'):
+            fdb.call_tool('fdb_form_demands_id', {'ref': ref})
+        with mock.patch.dict(os.environ, {'FDB_SMTP_HOST': 'smtp.example.com', 'FDB_SMTP_PASS': 'x'}):
+            seen, server, no_wait = self.mail_server()
+            with server, no_wait:
+                self.assertEqual(fdb.call_tool('fdb_send', {})['sent'], [allowed['ref']])
+        self.assertEqual(len(seen['messages']), 1)
+        for refs in ('all', ref):
+            self.assertEqual(fdb.call_tool('fdb_mark_sent', {'refs': refs})['marked_sent'], [])
+        self.assertEqual(fdb.load()['requests'][ref], paused)
+        fdb.call_tool('fdb_skip_brokers', {'text': name, 'undo': 'yes'})
+        self.assertIn(ref, form_page.read_text(encoding='utf-8'))
+        self.assertIn(ref, mail_page.read_text(encoding='utf-8'))
+        self.assertEqual([item['label'] for item in fdb.unsent(fdb.load())], ['answer-wants_id', 'final-notice'])
+
+    def test_skipped_replies_are_recorded_without_preparing_more_contact(self):
+        request = self.sent_request()
+        ref = request['ref']
+        request['due_at'] = fdb.now() - 1
+        fdb.skip_brokers(self.state, 'Example Broker 1')
+        self.assertEqual(fdb.chase(self.state)['reminders'], [])
+        for text, kind in [('Please send a copy of your passport.', 'wants_id'),
+                           ('Please submit your request through our privacy portal.', 'use_form'),
+                           ('Please send your request to other@broker1.example.com instead.', 'moved')]:
+            reply = fdb.read_reply(self.state, ref, text)
+            self.assertEqual(reply['kind'], kind)
+            self.assertIsNone(reply['answer'])
+            self.assertNotIn('form', reply)
+            self.assertIn('Reply: ' + kind, request['log'][-1])
+        self.assertEqual(request['state'], 'sent')
+        self.assertEqual(fdb.unsent(self.state), [])
+        fdb.skip_brokers(self.state, 'Example Broker 1', undo=True)
+        self.assertEqual([item['ref'] for item in fdb.chase(self.state)['reminders']], [ref])
+        fdb.skip_brokers(self.state, 'Example Broker 1')
+        fdb.read_reply(self.state, ref, 'Your information has been deleted.')
+        self.assertEqual(request['state'], 'done')
+        fdb.skip_brokers(self.state, 'Example Broker 1', undo=True)
+        self.assertEqual(fdb.unsent(self.state), [])
+
+    def test_skip_saved_between_smtp_messages_takes_effect_before_dispatch(self):
+        self.person()
+        first, paused, last = fdb.prepare(self.state, 3)
+        fdb.mark_sent(self.state, [paused['ref']])
+        # A redirected letter is a draft for a broker already contacted.
+        fdb.read_reply(self.state, paused['ref'], 'Please send your request to other@broker10.example.com instead.')
+        self.assertEqual(paused['state'], 'draft')
+        fdb.save(self.state)
+        seen, server, _ = self.mail_server()
+        with server, mock.patch.dict(os.environ, {'FDB_SMTP_HOST': 'smtp.example.com'}), \
+                mock.patch.object(fdb.time, 'sleep', side_effect=lambda _: fdb.call_tool('fdb_skip_brokers', {'text': 'Broker 10'})):
+            self.assertEqual(fdb.send_all(self.state, password='x'), [first['ref'], last['ref']])
+        self.assertEqual([message['To'] for message in seen['messages']], ['privacy@broker1.example.com', 'privacy@broker11.example.com'])
+        saved = fdb.load()
+        self.assertIn(paused['broker'], saved['skip'])
+        self.assertEqual(saved['requests'][paused['ref']]['state'], 'draft')
+
+    def test_skip_preserves_a_recent_send_and_survives_an_older_save(self):
+        self.person()
+        request = fdb.prepare(self.state, 1)[0]
+        fdb.save(self.state)
+        before_send = fdb.load()
+        fdb.mark_sent(self.state, [request['ref']])
+        fdb.read_reply(self.state, request['ref'], 'Please send a copy of your passport.')
+        fdb.save(self.state)
+        fdb.skip_brokers(before_send, 'Example Broker 1')
+        self.assertEqual(fdb.load()['requests'][request['ref']], request)
+        page = Path(fdb.write_send_page(self.state))
+        self.assertIn(request['ref'], page.read_text(encoding='utf-8'))
+        fdb.save(self.state)
+        self.assertIn(request['broker'], fdb.load()['skip'])
+        self.assertNotIn(request['ref'], page.read_text(encoding='utf-8'))
+
+    def test_setup_and_skip_leave_the_outbox_absent_until_needed(self):
+        box = Path(self.folder.name, 'outbox')
+        fdb.call_tool('fdb_setup', {'name': 'Avery Exampleton', 'email': 'avery@example.com', 'place': 'uk'})
+        fdb.call_tool('fdb_add_broker', {'name': 'Example Broker', 'email': 'privacy@broker.example.com'})
+        fdb.call_tool('fdb_skip_brokers', {'text': 'Example Broker'})
+        self.assertFalse(box.exists())
+        saved = fdb.load()
+        self.assertEqual(saved['skip'], list(saved['brokers']))
+
+    def test_dispatch_checks_saved_exclusions_without_reopening_the_profile(self):
+        self.person()
+        first, second = fdb.prepare(self.state, 2)
+        fdb.save(self.state)
+        saved = fdb.load()
+        fdb.skip_brokers(saved, 'Broker 10')
+        seen, server, no_wait = self.mail_server()
+        with server, no_wait, mock.patch.dict(os.environ, {'FDB_SMTP_HOST': 'smtp.example.com'}), \
+                mock.patch.object(fdb, 'load', side_effect=AssertionError('profile already open')):
+            self.assertEqual(fdb.send_all(self.state, password='x'), [first['ref']])
+        self.assertEqual([m['To'] for m in seen['messages']], ['privacy@broker1.example.com'])
+        self.assertNotIn(second['ref'], fdb.load()['requests'])
+
     def test_a_form_that_demands_id_is_not_the_end_of_the_request(self):
         # 1. They already had the request by email and sent you to a form that wants ID: the demand is answered.
         request = self.sent_request('california')

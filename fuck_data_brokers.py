@@ -40,6 +40,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import contextmanager
 from email.message import EmailMessage
 from pathlib import Path
 
@@ -122,7 +123,37 @@ def load():
     return json.loads(file.read_text(encoding='utf-8'))
 
 
-def save(state):
+@contextmanager
+def state_write_lock():
+    # state.json is replaced on save. The profile directory stays in place.
+    folder = home()
+    if os.name == 'nt':
+        import msvcrt
+        locks = folder / '.fdb-locks'
+        locks.mkdir(exist_ok=True)
+        with (locks / 'state.lock').open('a+b') as lock:
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+            yield
+    else:
+        import fcntl
+        directory = os.open(folder, os.O_RDONLY)
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(directory)
+
+
+def read_saved_state(default):
+    file = home() / 'state.json'
+    try:
+        return json.loads(file.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return default
+
+
+def write_state(state):
     file = home() / 'state.json'
     temp = file.with_suffix('.tmp')
     temp.write_text(json.dumps(state, indent=1, ensure_ascii=False), encoding='utf-8')
@@ -131,6 +162,17 @@ def save(state):
         os.chmod(file, 0o600)
     except OSError:
         pass
+
+
+def save(state):
+    with state_write_lock():
+        saved = read_saved_state({}).get('skip')
+        skips_changed = saved is not None and saved != state.get('skip')
+        if skips_changed:
+            set_skipped(state, set(saved))
+        write_state(state)
+        if skips_changed:
+            refresh_existing_pages(state)
 
 
 def now():
@@ -506,11 +548,17 @@ def gmail_link(to, subject, body):
     return 'https://mail.google.com/mail/?view=cm&fs=1&to=' + urllib.parse.quote(to) + '&su=' + urllib.parse.quote(subject) + '&body=' + urllib.parse.quote(body)
 
 
+def contactable_requests(state):
+    skipped = set(state.get('skip', ()))
+    return {ref: r for ref, r in state['requests'].items() if r['broker'] not in skipped}
+
+
 def unsent(state):
     """Every email waiting to go: first letters, then answers, reminders and final notices."""
+    requests = contactable_requests(state)
     items = [{'ref': r['ref'], 'label': 'request', 'to': state['brokers'][r['broker']]['email'], 'subject': r['subject'], 'body': r['body'], 'broker': state['brokers'][r['broker']]['name']}
-             for r in state['requests'].values() if r['state'] == 'draft' and r.get('via') != 'form']
-    return items + [dict(item, broker=state['brokers'][state['requests'][item['ref']]['broker']]['name']) for item in state.get('mail', []) if item['ref'] in state['requests']]
+             for r in requests.values() if r['state'] == 'draft' and r.get('via') != 'form']
+    return items + [dict(item, broker=state['brokers'][requests[item['ref']]['broker']]['name']) for item in state.get('mail', []) if item['ref'] in requests]
 
 
 def write_send_page(state):
@@ -574,7 +622,7 @@ def mail_link(to, subject, body):
     return 'mailto:' + urllib.parse.quote(to) + '?subject=' + urllib.parse.quote(subject), True
 
 
-def smtp_send(profile, items, password=None, sent=lambda item: None):
+def smtp_send(profile, items, password=None, sent=lambda item: None, can_send=lambda item: True):
     """Send through your own mailbox. The password is read from the environment or asked for, and never saved.
     The connection is encrypted and the server's identity is checked before the password is given.
     `sent` is called after each email the server accepts, so a failure half way never causes a second copy."""
@@ -587,6 +635,8 @@ def smtp_send(profile, items, password=None, sent=lambda item: None):
         for number, item in enumerate(items):
             if number:
                 time.sleep(2)  # no need to look like the spammers we are writing to
+            if not can_send(item):
+                continue
             server.send_message(make_email(profile, item['to'], item['subject'], item['body']))
             sent(item)
 
@@ -619,19 +669,36 @@ def find_brokers(state, text='', limit=50):
     return {'matching': len(found), 'brokers': found[:limit]}
 
 
+def set_skipped(state, skipped):
+    state['skip'] = sorted(skipped)
+    for ref, request in list(state['requests'].items()):
+        if request['broker'] in skipped and request['state'] == 'draft' and not request['sent_at']:
+            del state['requests'][ref]
+
+
+def refresh_existing_pages(state):
+    if (home() / 'outbox' / 'send.html').is_file():
+        write_send_page(state)
+    if (home() / 'outbox' / 'forms.html').is_file():
+        write_forms_page(state)
+
+
 def skip_brokers(state, text, undo=False):
-    """Leave brokers out. You decide who gets a letter: a broker you skip is never written to, and a letter
-    already written for it but not yet sent is thrown away."""
+    """Discard first letters never sent. Pause pending correspondence for brokers already contacted."""
     want = str(text).strip().lower()
     if not want:
         raise Oops('Say which brokers: a word from their name.')
     keys = [key for key, b in state['brokers'].items() if want in b['name'].lower()]
-    skipped = set(state.get('skip', []))
-    skipped = skipped - set(keys) if undo else skipped | set(keys)
-    state['skip'] = sorted(skipped)
-    if not undo:
-        for ref in [ref for ref, r in state['requests'].items() if r['broker'] in keys and r['state'] == 'draft' and not r['sent_at']]:
-            del state['requests'][ref]
+    with state_write_lock():
+        saved = read_saved_state(state)
+        skipped = set(saved.get('skip', ()))
+        skipped = skipped - set(keys) if undo else skipped | set(keys)
+        set_skipped(saved, skipped)
+        write_state(saved)
+        if state is not saved:
+            set_skipped(state, skipped)
+        if keys:
+            refresh_existing_pages(saved)
     return {'brokers': sorted(state['brokers'][key]['name'] for key in keys), 'skipped_now': not undo}
 
 
@@ -678,6 +745,10 @@ def form_waiting(request):
     return request['state'] == 'form' or request['state'] == 'draft' and request.get('via') == 'form'
 
 
+def waiting_forms(state):
+    return [r for r in contactable_requests(state).values() if form_waiting(r)]
+
+
 def prepare_forms(state, limit=10, match=''):
     """For brokers with no email address: the form you fill in yourself, with everything ready to paste.
     You are the person, so you press submit and you do any CAPTCHA. Nothing is bypassed and nothing is submitted for you."""
@@ -686,9 +757,7 @@ def prepare_forms(state, limit=10, match=''):
 
 def write_forms_page(state):
     profile, cards, e = need_profile(state), [], html.escape
-    for request in state['requests'].values():
-        if not form_waiting(request):
-            continue
+    for request in waiting_forms(state):
         broker = state['brokers'][request['broker']]
         cards.append('<section><h2>' + e(broker['name']) + ' <small>' + e(request['ref']) + '</small></h2>'
                      '<p><a class="go" href="' + e(form_url(broker)) + '" target="_blank" rel="noopener noreferrer">Open their form</a></p>'
@@ -710,10 +779,12 @@ def queue(state, profile, broker, ref, label, subject, body):
 
 def mark_sent(state, refs):
     done = []
+    requests = contactable_requests(state)
+    refs = [ref for ref in refs if ref in requests]
     state['mail'] = [item for item in state.get('mail', []) if item['ref'] not in refs]
     for ref in refs:
-        request = state['requests'].get(ref)
-        if request and request['state'] in ('draft', 'form'):
+        request = requests[ref]
+        if request['state'] in ('draft', 'form'):
             words = 'Form submitted' if form_waiting(request) else 'Sent'
             request.update(state='sent', sent_at=request['sent_at'] or now(), due_at=now() + DEADLINE_DAYS[request['law']] * DAY)
             log(request, words + '. They have until ' + day(request['due_at']) + '.')
@@ -725,6 +796,11 @@ def send_all(state, limit=20, password=None):
     """Send what is waiting: follow-ups first, then first letters, up to the limit. Each one is recorded the moment
     the mail server accepts it and the record is saved, so stopping half way never sends anything twice."""
     profile = need_profile(state)
+
+    def can_send(item):
+        request = state['requests'].get(item['ref'])
+        return request is not None and request['broker'] not in read_saved_state({}).get('skip', state.get('skip', ()))
+
     items, done = unsent(state), []
     items = [i for i in items if i['label'] != 'request'] + [i for i in items if i['label'] == 'request'][:limit]
 
@@ -738,7 +814,8 @@ def send_all(state, limit=20, password=None):
         save(state)
 
     try:
-        smtp_send(profile, items, password, accepted)
+        if items:
+            smtp_send(profile, items, password, accepted, can_send)
     except (OSError, smtplib.SMTPException) as problem:
         if done:
             raise Oops(str(len(done)) + ' sent and recorded, then it stopped: ' + explain(problem) + ' Run "send" again for the rest; nothing will be sent twice.')
@@ -841,6 +918,15 @@ def read_reply(state, ref, text):
     broker, kind = state['brokers'][request['broker']], classify(text, state.get('learned', ()))
     result = {'ref': ref, 'broker': broker['name'], 'kind': kind, 'meaning': MEANING[kind], 'answer': None}
     log(request, 'Reply: ' + kind + '.')
+    if request['broker'] in state.get('skip', ()):
+        if kind in ('done', 'no_record', 'bounced'):
+            request['state'] = kind
+            state['mail'] = [item for item in state.get('mail', []) if item['ref'] != ref]
+        elif kind == 'received':
+            request['state'] = 'acknowledged' if request['state'] == 'sent' else request['state']
+        if kind not in ('done', 'no_record', 'received'):
+            result['meaning'] = 'Reply recorded. You skipped this broker.'
+        return result
     if kind == 'unclear':
         result['meaning'] += ' Then teach me, so I read the next one myself: teach KIND "a few words from it". KIND is one of: ' + ', '.join(k for k in MEANING if k != 'unclear') + '.'
     moved = next((a for a in re.findall(r'[\w.+-]+@[\w-]+(?:\.[\w-]+)+', str(text).lower()) if kind == 'moved' and a != broker['email'] and a.split('@')[1] == broker['email'].split('@')[-1]), '')
@@ -928,6 +1014,8 @@ def form_demands_id(state, ref):
     request = state['requests'].get(str(ref or '').strip())
     if not request:
         raise Oops('No request with reference ' + str(ref) + '.')
+    if request['broker'] in state.get('skip', ()):
+        raise Oops('You skipped this broker.')
     if not (form_waiting(request) or request.get('via') == 'form'):
         raise Oops('That request is not waiting on a form.')
     broker = state['brokers'][request['broker']]
@@ -958,7 +1046,7 @@ def chase(state):
     profile, out = need_profile(state), {'reminders': [], 'complaints': []}
     for request in state['requests'].values():
         broker, waiting = state['brokers'][request['broker']], request['state'] in ('sent', 'acknowledged', 'answered')
-        if waiting and request['due_at'] and request['due_at'] < now() and not request.get('reminded'):
+        if request['broker'] not in state.get('skip', ()) and waiting and request['due_at'] and request['due_at'] < now() and not request.get('reminded'):
             subject, body = reminder_letter(profile, broker, request['law'], request)
             request['reminded'] = now()
             log(request, 'Reminder written.')
@@ -987,7 +1075,7 @@ def routine(state, limit=20, send=False, read=False):
         done['notes'].append('The broker list was not refreshed: ' + (str(problem) or type(problem).__name__)[:120])
     done['letters_written'] = len(prepare(state, limit))
     prepare_forms(state, limit)
-    done['forms_waiting'] = sum(1 for r in state['requests'].values() if form_waiting(r))
+    done['forms_waiting'] = len(waiting_forms(state))
     if read:
         try:
             done['notes'].append(str(len(inbox(state))) + ' new replies read from your mailbox.')
@@ -1051,17 +1139,20 @@ TOOLS = [
 
 def record_sent(state, refs):
     if refs == ['all']:
-        refs, state['mail'] = [r['ref'] for r in state['requests'].values() if r['state'] == 'draft' and r.get('via') != 'form'], []
+        requests = contactable_requests(state)
+        refs = [r['ref'] for r in requests.values() if r['state'] == 'draft' and r.get('via') != 'form']
+        state['mail'] = [item for item in state.get('mail', []) if item['ref'] in state['requests'] and item['ref'] not in requests]
     return mark_sent(state, refs)
 
 
 def call_tool(name, args):
     state = load()
+    if name == 'fdb_skip_brokers':
+        return skip_brokers(state, args.get('text', ''), str(args.get('undo', '')).strip().lower() in ('yes', 'true', '1'))
     simple = {
         'fdb_status': lambda: status(state), 'fdb_import_brokers': lambda: {**load_brokers(state), 'credit': REGISTRY_CREDIT},
         'fdb_add_broker': lambda: {'added': add_broker(state, args.get('name', ''), args.get('email', ''), args.get('website', ''))},
         'fdb_find_brokers': lambda: find_brokers(state, args.get('text', '')), 'fdb_form_demands_id': lambda: form_demands_id(state, args.get('ref', '')),
-        'fdb_skip_brokers': lambda: skip_brokers(state, args.get('text', ''), str(args.get('undo', '')).strip().lower() in ('yes', 'true', '1')),
         'fdb_mark_sent': lambda: {'marked_sent': record_sent(state, [r.strip() for r in str(args.get('refs', '')).split(',') if r.strip()])},
         'fdb_read_reply': lambda: read_reply(state, str(args.get('ref', '')).strip(), args.get('text', '')),
         'fdb_routine': lambda: routine(state, int(args.get('limit') or 20), read=str(args.get('read_inbox', '')).strip().lower() in ('yes', 'true', '1')), 'fdb_chase': lambda: {**chase(state), 'send_page': write_send_page(state)},
@@ -1083,7 +1174,7 @@ def call_tool(name, args):
         profile = need_profile(state)
         out = {'forms': [{'ref': r['ref'], 'broker': state['brokers'][r['broker']]['name'], 'form_page': form_url(state['brokers'][r['broker']]),
                           'enter': {**{key: profile[key] for key in ('name', 'email', 'email2', 'city', 'region', 'country') if key in profile}, 'request_text': r['body']}}
-                         for r in state['requests'].values() if form_waiting(r)],
+                         for r in waiting_forms(state)],
                'page_for_the_person': write_forms_page(state)}
     elif name == 'fdb_check_inbox':
         if not os.environ.get('FDB_SMTP_PASS'):
@@ -1219,7 +1310,7 @@ def do_letters(state, limit=20, match=None, everything=False):
 
 def do_forms(state, limit=10):
     made = prepare_forms(state, limit)
-    waiting = [r for r in state['requests'].values() if form_waiting(r)]
+    waiting = waiting_forms(state)
     if not waiting:
         print('\nNo form-only brokers waiting. Either you did them all, or run "brokers" first.')
         return
@@ -1394,10 +1485,12 @@ def main(argv=None):
     if args.command in (None, 'mcp', 'update-list'):
         return menu() if not args.command else mcp_serve() if args.command == 'mcp' else do_update_list(args)
     state = load()
+    if args.command == 'skip':
+        return attempt(lambda: do_skip(state, args.text, args.undo))
     run = {
         'setup': lambda: do_setup(state), 'brokers': lambda: do_import(state), 'chase': lambda: do_chase(state), 'status': lambda: show(status(state)), 'more': lambda: do_more(state),
         'add': lambda: print('Added ' + add_broker(state, args.name, args.email, args.website)),
-        'letters': lambda: do_letters(state, args.limit, args.match, args.everything), 'apps': lambda: show(apps(state, args.text)), 'find': lambda: do_find(state, args.text), 'skip': lambda: do_skip(state, args.text, args.undo),
+        'letters': lambda: do_letters(state, args.limit, args.match, args.everything), 'apps': lambda: show(apps(state, args.text)), 'find': lambda: do_find(state, args.text),
         'noid': lambda: do_noid(state, args.ref), 'send': lambda: do_send(state, args.limit), 'forms': lambda: do_forms(state, args.limit),
         'sent': lambda: print('Marked as sent: ' + (', '.join(record_sent(state, args.refs)) or 'nothing')), 'reply': lambda: do_reply(state, args.ref, args.file), 'auto': lambda: do_auto(state, args.limit, args.send, args.inbox), 'inbox': lambda: do_inbox(state),
         'teach': lambda: print('Learned. Rules you taught it: ' + str(teach(state, args.kind, args.phrase)['rules_you_taught']) + '. Run "share" to give them to everyone.'),
