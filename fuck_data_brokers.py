@@ -337,6 +337,8 @@ def gather(old=None, fetcher=None, conditional=True, files=None):
     order, first = [source['key'] for source in SOURCES] + ['more'], {}
     for key in sorted(brokers, key=lambda k: (order.index(k.split('-')[0]) if k.split('-')[0] in order else len(order), k)):
         broker = brokers[key]
+        if not https_form_address(broker.get('rights_url')):
+            broker['rights_url'] = ''
         broker.pop('same_as', None)
         same = first.setdefault(name_key(broker['name']) or key, key)
         if same != key:
@@ -605,7 +607,7 @@ def log(request, text):
 def apps(state, text=''):
     """Social media, shops and big tech. Nothing is ever written to one of these unless you name it: letters --match NAME.
     That letter leaves your account alone. With --everything it asks for all of it, account included; download your data first."""
-    return [{'name': b['name'], 'letter': 'letters --match "' + b['name'] + '"' if b.get('email') else 'they publish no privacy email; use their page', 'their_privacy_page': form_url(b),
+    return [{'name': b['name'], 'letter': 'letters --match "' + b['name'] + '"' if b.get('email') else 'check the form address in the privacy notice on the company\'s official website', 'their_privacy_page': form_url(b),
              'download_your_data_first': b.get('export_url', ''), 'close_your_account_yourself': b.get('delete_url', '')}
             for key, b in sorted(state['brokers'].items(), key=lambda item: item[1]['name'].lower()) if key.startswith('app-') and str(text).strip().lower() in b['name'].lower()]
 
@@ -665,9 +667,31 @@ def web_address(value):
     return url if re.match(r'https?://[^\s"<>]+$', url, re.IGNORECASE) else ''
 
 
+def https_form_address(value):
+    """An HTTPS address the person can check against the broker's own privacy notice."""
+    url = web_address(value)
+    if not url.isprintable() or '\\' in url:
+        return ''
+    try:
+        parts = urllib.parse.urlsplit(url)
+        if parts.scheme != 'https' or parts.port == 0:
+            return ''
+    except ValueError:
+        return ''
+    if not re.fullmatch(r'(?:[a-z0-9-]+\.)+[a-z][a-z0-9-]+(?::[0-9]+)?', parts.netloc, re.I | re.ASCII):
+        return ''
+    # The People Searchers registry entry contains this typo. No replacement form has been confirmed.
+    if ('.' + parts.hostname).endswith('.peopesearcher.cm'):
+        return ''
+    return url
+
+
 def form_url(broker):
-    """Where the broker takes privacy requests: its registered privacy page, or failing that its website."""
-    return web_address(broker.get('rights_url')) or web_address(broker.get('website'))
+    return https_form_address(broker.get('rights_url')) or https_form_address(broker.get('website'))
+
+
+FORM_REVIEW = ("Open the broker's official website independently. Use its privacy notice to check the full HTTPS address, "
+               "including the broker's page on a third-party portal. If the address changes, check it again before entering personal details.")
 
 
 def form_text(profile, law, ref):
@@ -690,13 +714,19 @@ def write_forms_page(state):
         if not form_waiting(request):
             continue
         broker = state['brokers'][request['broker']]
-        cards.append('<section><h2>' + e(broker['name']) + ' <small>' + e(request['ref']) + '</small></h2>'
-                     '<p><a class="go" href="' + e(form_url(broker)) + '" target="_blank" rel="noopener noreferrer">Open their form</a></p>'
+        heading = '<section><h2>' + e(broker['name']) + ' <small>' + e(request['ref']) + '</small></h2>'
+        url = form_url(broker)
+        if not url:
+            cards.append(heading + '<p>No HTTPS address is available. Find the form through the broker\'s own privacy notice.</p></section>')
+            continue
+        cards.append(heading + '<p>Address to check: <code>' + e(url) + '</code></p>'
+                     '<details><summary>I checked this address in the broker\'s privacy notice</summary>'
+                     '<p><a class="go" href="' + e(url) + '" target="_blank" rel="noopener noreferrer">Open checked address</a></p>'
                      '<p>Paste as needed: <button data-copy="' + e(profile['name']) + '">Copy name</button> <button data-copy="' + e(profile['email']) + '">Copy email</button> '
                      + ('<button data-copy="' + e(profile['email2']) + '">Copy other email</button> ' if profile.get('email2') else '')
                      + ('<button data-copy="' + e(where(profile)) + '">Copy city</button> ' if where(profile) else '') + '<button data-copy="' + e(request['body']) + '">Copy request text</button></p>'
-                     '<pre>' + e(request['body']) + '</pre></section>')
-    return write_page('forms.html', 'Forms to fill in', 'brokers that hide behind a form', 'These ones will not act on an email, so you fill in their form. Open it, pick "delete" and "do not sell or share", '
+                     '<pre>' + e(request['body']) + '</pre></details></section>')
+    return write_page('forms.html', 'Forms to fill in', 'brokers that hide behind a form', FORM_REVIEW + ' After you check the form, pick "delete" and "do not sell or share", '
                       'paste your details, do their CAPTCHA, submit. Give them only what is on this page. If a form demands a photo of your ID, close the tab '
                       'and run <code>noid</code> with that reference: the request carries on without the form. '
                       'When you are done, run <code>sent</code> with the references you submitted.', cards)
@@ -852,7 +882,7 @@ def read_reply(state, ref, text):
         # You are right here, so filling their form beats arguing about it by email.
         request.update(state='form', via='form', body=form_text(profile, request['law'], ref))
         result['form'] = form_url(broker)
-        result['meaning'] += ' It is on your forms page now: run "forms".'
+        result['meaning'] += ' It is on your forms page now: run "forms". ' + FORM_REVIEW
     elif kind in ('done', 'no_record', 'bounced'):
         request['state'] = kind
     elif kind == 'received':
@@ -1032,7 +1062,7 @@ TOOLS = [
     ('fdb_find_brokers', 'Look through the broker list by name. Use it to show the person who is on the list before any letter is written.', {'text': 'Part of a broker name; leave out to see the first 50'}, []),
     ('fdb_skip_brokers', 'Leave out every broker whose name contains the text, so it is never written to. The person decides who gets a letter. Set undo to "yes" to put them back.', {'text': 'Part of a broker name', 'undo': '"yes" to stop skipping them'}, ['text']),
     ('fdb_write_letters', 'Write deletion and opt-out letters for brokers not yet asked. Returns each letter and its draft file. Sends nothing. Each letter gives the broker the person\'s name, email address and city, and nothing else.', {'limit': 'How many (default 20)', 'match': 'Only brokers whose name contains this text'}, []),
-    ('fdb_forms', 'For brokers that answered "use our form", or publish no email address: returns each broker\'s own form page and the exact values to enter. If you have a browser tool you may open the page and fill the fields while the person watches; the person completes any CAPTCHA and presses submit themselves. Enter only the values given. Never upload an identity document. Afterwards call fdb_mark_sent.', {'limit': 'How many (default 10)', 'match': 'Only brokers whose name contains this text'}, []),
+    ('fdb_forms', 'List form addresses for the person to check. ' + FORM_REVIEW + ' Only after the person confirms a request reference and its exact address, call again with both. Fill values only at that address. The person completes any CAPTCHA and presses submit. Never upload an identity document. Afterwards call fdb_mark_sent.', {'limit': 'How many (default 10)', 'match': 'Only brokers whose name contains this text', 'confirmed_ref': 'Request reference checked by the person', 'confirmed_url': 'Exact HTTPS address checked by the person'}, []),
     ('fdb_form_demands_id', 'Call this when a broker\'s form will not go through without a photo of the person\'s identity document. Never upload one. The request carries on by email, or the tool says where to complain.', {'ref': 'Request reference'}, ['ref']),
     ('fdb_send', 'Send the written letters through the person\'s own free mailbox. Needs FDB_SMTP_PASS set to an app password. Ask the person before sending. Without it, give them the send page from fdb_write_letters.', {'limit': 'How many (default 20)'}, []),
     ('fdb_mark_sent', 'Record that the person sent these letters themselves.', {'refs': 'Comma-separated references, or "all"'}, ['refs']),
@@ -1079,11 +1109,19 @@ def call_tool(name, args):
                'send_page': write_send_page(state),
                'next': 'The person opens send_page in a browser and clicks one button per letter (free, no setup), then you call fdb_mark_sent. Or use fdb_send if an app password is set.'}
     elif name == 'fdb_forms':
-        prepare_forms(state, int(args.get('limit') or 10), args.get('match', ''))
+        if not (args.get('confirmed_ref') or args.get('confirmed_url')):
+            prepare_forms(state, int(args.get('limit') or 10), args.get('match', ''))
         profile = need_profile(state)
-        out = {'forms': [{'ref': r['ref'], 'broker': state['brokers'][r['broker']]['name'], 'form_page': form_url(state['brokers'][r['broker']]),
-                          'enter': {**{key: profile[key] for key in ('name', 'email', 'email2', 'city', 'region', 'country') if key in profile}, 'request_text': r['body']}}
-                         for r in state['requests'].values() if form_waiting(r)],
+        forms = []
+        for request in state['requests'].values():
+            if form_waiting(request):
+                broker = state['brokers'][request['broker']]
+                url = form_url(broker)
+                item = {'ref': request['ref'], 'broker': broker['name'], 'form_page': url}
+                if url and request['ref'] == args.get('confirmed_ref') and url == args.get('confirmed_url'):
+                    item['enter'] = {**{key: profile[key] for key in ('name', 'email', 'email2', 'city', 'region', 'country') if key in profile}, 'request_text': request['body']}
+                forms.append(item)
+        out = {'forms': forms, 'check_before_entry': FORM_REVIEW,
                'page_for_the_person': write_forms_page(state)}
     elif name == 'fdb_check_inbox':
         if not os.environ.get('FDB_SMTP_PASS'):
@@ -1218,13 +1256,14 @@ def do_letters(state, limit=20, match=None, everything=False):
 
 
 def do_forms(state, limit=10):
-    made = prepare_forms(state, limit)
+    prepare_forms(state, limit)
+    page = write_forms_page(state)
     waiting = [r for r in state['requests'].values() if form_waiting(r)]
     if not waiting:
         print('\nNo form-only brokers waiting. Either you did them all, or run "brokers" first.')
         return
     print('\n' + str(len(waiting)) + ' brokers insist on their own form. Of course they do.')
-    print('Open this page. It has each form and your details ready to paste:\n  ' + write_forms_page(state))
+    print('Open this page to check the form addresses before you enter your details:\n  ' + page)
     print('You press submit and you do the CAPTCHA. Then run "sent" with the references you finished.')
     print('If a form demands a photo of your ID, close the tab and run "noid" with its reference. The request carries on without it.')
 

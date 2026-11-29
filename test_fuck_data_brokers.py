@@ -446,6 +446,74 @@ class Case(unittest.TestCase):
         self.assertEqual(fdb.form_url({'rights_url': 'call us', 'website': 'https://example.com'}), 'https://example.com')
         self.assertEqual(fdb.form_url({'rights_url': 'call us on the phone', 'website': ''}), '')
 
+    def test_only_usable_https_addresses_are_offered_for_review(self):
+        valid = 'https://portal.example.org/rights?tenant=broker'
+        self.assertEqual(fdb.form_url({'website': 'broker.example.com', 'rights_url': valid}), valid)
+        self.assertEqual(fdb.form_url({'rights_url': 'https://broker.example.com:8443/form'}), 'https://broker.example.com:8443/form')
+        for unsafe in ('http://portal.example.org/form', 'https://broker.example.com@portal.example.org/request',
+                       'https://portal.example.org\\broker.example.com', 'https://broker.example.com:99999/form',
+                       'https://[invalid', 'https://broker.example.com/one\x00two', 'https://peopesearcher.cm/form'):
+            with self.subTest(unsafe=unsafe):
+                self.assertEqual(fdb.form_url({'rights_url': unsafe}), '')
+                self.assertEqual(fdb.form_url({'website': unsafe}), '')
+                self.assertEqual(fdb.form_url({'rights_url': unsafe, 'website': 'broker.example.com'}), 'https://broker.example.com')
+
+    def test_person_checks_the_exact_portal_for_each_request_before_entry(self):
+        self.person()
+        portal = 'https://portal.example.org/form?tenant=one&region=west'
+        for key in ('ca-1', 'ca-2'):
+            self.state['brokers'][key].update(email='', rights_url=portal)
+        fdb.save(self.state)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(fdb.main(['forms']), 0)
+        result = fdb.call_tool('fdb_forms', {})
+        a, b = result['forms']
+        self.assertEqual([item['form_page'] for item in (a, b)], [portal, portal])
+        self.assertNotIn('avery@example.com', json.dumps(result))
+        self.assertIn('privacy notice', result['check_before_entry'])
+        page = Path(result['page_for_the_person']).read_text(encoding='utf-8')
+        for card in page.split('<section>')[1:]:
+            before, inside = card.split('<details>')
+            self.assertIn('tenant=one&amp;region=west', before)
+            self.assertNotIn('href=', before)
+            self.assertNotIn('data-copy=', before)
+            self.assertIn('href="https://portal.example.org/form?tenant=one&amp;region=west"', inside)
+            self.assertIn('data-copy="avery@example.com"', inside)
+        approved = {'confirmed_ref': a['ref'], 'confirmed_url': portal}
+        first, other = fdb.call_tool('fdb_forms', approved)['forms']
+        self.assertEqual(first['enter']['email'], 'avery@example.com')
+        self.assertNotIn('enter', other)
+        state = fdb.load()
+        state['brokers']['ca-1']['rights_url'] = portal.replace('one', 'two')
+        state['brokers']['ca-2'].update(website='', rights_url='http://portal.example.org/')
+        fdb.save(state)
+        changed = fdb.call_tool('fdb_forms', approved)
+        self.assertNotIn('enter', changed['forms'][0])
+        self.assertEqual(changed['forms'][1]['form_page'], '')
+        unavailable = Path(changed['page_for_the_person']).read_text(encoding='utf-8').split('<section>')[-1]
+        self.assertIn('No HTTPS', unavailable)
+        self.assertNotIn('href=', unavailable)
+        self.assertNotIn('data-copy=', unavailable)
+        self.assertNotIn('avery@example.com', unavailable)
+
+    def test_list_refresh_drops_unsafe_form_addresses_from_new_and_cached_rows(self):
+        target = Path(self.folder.name, 'list.json')
+        csv = REGISTRY.replace('https://broker1.example.com/privacy', 'http://peopesearcher.cm;')
+        source = dict(fdb.SOURCES[0], least=1)
+        with mock.patch.object(fdb, 'SOURCES', [source]), mock.patch.object(fdb, 'fetch', return_value=(csv, {})):
+            self.assertEqual(fdb.write_list(target)['problems'], [])
+        data = json.loads(target.read_text(encoding='utf-8'))
+        self.assertEqual(data['brokers']['ca-1']['rights_url'], '')
+        good = data['brokers']['ca-2']['rights_url']
+        self.assertEqual(good, 'https://broker2.example.com/privacy')
+        data['brokers']['ca-1']['rights_url'] = 'http://peopesearcher.cm;'
+        target.write_text(json.dumps(data), encoding='utf-8')
+        with mock.patch.object(fdb, 'SOURCES', [source]), mock.patch.object(fdb, 'fetch', return_value=(None, {})):
+            self.assertEqual(fdb.write_list(target)['problems'], [])
+        refreshed = json.loads(target.read_text(encoding='utf-8'))['brokers']
+        self.assertEqual(refreshed['ca-1']['rights_url'], '')
+        self.assertEqual(refreshed['ca-2']['rights_url'], good)
+
     def test_done_and_no_record_close_the_request_and_quiet_brokers_get_one_reminder(self):
         self.person()
         a, b, c = fdb.prepare(self.state, 3)

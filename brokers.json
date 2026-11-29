@@ -3166,7 +3166,7 @@
   "ca-1396": {
    "email": "support@peoplesearcher.com",
    "name": "The People Searchers LLC",
-   "rights_url": "http://peopesearcher.cm;",
+   "rights_url": "",
    "source": "california registry",
    "website": "http://www.peoplesearcher.com; http://www.secretinfo.org"
   },
@@ -3215,7 +3215,7 @@
   "ca-1403": {
    "email": "phil@dresdendirect.com",
    "name": "Dresden Direct inc.",
-   "rights_url": "http://dresdendirect.com",
+   "rights_url": "",
    "source": "california registry",
    "website": "http://dresdendirect.com"
   },
@@ -6693,7 +6693,7 @@
   "or-data-00216": {
    "email": "support@peoplesearcher.com",
    "name": "THE PEOPLE SEARCHERS LLC",
-   "rights_url": "http://www.peoplesearcher.com",
+   "rights_url": "",
    "same_as": "ca-1396",
    "source": "oregon registry",
    "website": "http://www.peoplesearcher.com"
@@ -6701,7 +6701,7 @@
   "or-data-00217": {
    "email": "support@checksecrets.com",
    "name": "TRUTH NOW LLC",
-   "rights_url": "http://www.checksecrets.com",
+   "rights_url": "",
    "same_as": "ca-1398",
    "source": "oregon registry",
    "website": "http://www.checksecrets.com"
@@ -6921,7 +6921,7 @@
   "or-data-00251": {
    "email": "",
    "name": "WEALTHFEED",
-   "rights_url": "Online",
+   "rights_url": "",
    "same_as": "ca-1426",
    "source": "oregon registry",
    "website": "Online"
@@ -6929,7 +6929,7 @@
   "or-data-00252": {
    "email": "",
    "name": "COGNISM INC",
-   "rights_url": "Yes",
+   "rights_url": "",
    "same_as": "ca-1213",
    "source": "oregon registry",
    "website": "Yes"
@@ -7306,7 +7306,7 @@
   "or-data-00315": {
    "email": "",
    "name": "EXELATE INC",
-   "rights_url": "Users can opt-out on our opt-out page at https://sites.nielsen.com/legal/privacy-statement/exelate-privacy-policy/opt-in-opt-out/ with an email address, MAID, or their browser.",
+   "rights_url": "",
    "same_as": "ca-1520",
    "source": "oregon registry",
    "website": "Users can opt-out on our opt-out page at https://sites.nielsen.com/legal/privacy-statement/exelate-privacy-policy/opt-in-opt-out/ with an email address, MAID, or their browser."
@@ -7465,7 +7465,7 @@
   "or-data-00336": {
    "email": "",
    "name": "INSTITUTIONAL SHAREHOLDER SERVICES",
-   "rights_url": "N/A",
+   "rights_url": "",
    "same_as": "ca-1343",
    "source": "oregon registry",
    "website": "N/A"
@@ -7614,7 +7614,7 @@
   "or-data-00358": {
    "email": "",
    "name": "WINR DATA B V",
-   "rights_url": "N/A",
+   "rights_url": "",
    "source": "oregon registry",
    "website": "N/A"
   },
@@ -8943,7 +8943,7 @@
   "tx-20240080": {
    "email": "brian@leadzod.com",
    "name": "MediaZod LLC dba LeadZod",
-   "rights_url": "HTTP://leadzod.com",
+   "rights_url": "",
    "source": "texas registry",
    "website": "HTTP://leadzod.com"
   },
@@ -11430,7 +11430,7 @@
   "tx-20260099": {
    "email": "monica@datashark.net",
    "name": "Netunim, LLC dba DataShark",
-   "rights_url": "http://www.countshark.net/grid_privacy/",
+   "rights_url": "",
    "source": "texas registry",
    "website": "www.countshark.net"
   },

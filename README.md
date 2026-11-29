@@ -110,7 +110,9 @@ The one thing it cannot do for you is read your inbox. When a broker answers, pa
 
 Some will not act on an email. They want you on their web form, behind a CAPTCHA, because a company that scrapes the internet with bots would like to be sure you are not a bot.
 
-Run `python fuck_data_brokers.py forms`. You get a page with a link to each broker's own form and copy buttons for exactly what to paste. You fill it in, you do the CAPTCHA, you press submit. Then tell the tool: `python fuck_data_brokers.py sent req-1a2b3c4d`.
+Run `python fuck_data_brokers.py forms` to build a fresh page. Open the broker's official website independently. Use its privacy notice to check the full HTTPS address on your forms page. A broker can use a third-party portal. Check the address for that broker, including the path and any query parameters. If the page redirects, check the final address before you enter personal details.
+
+Once you confirm the address, expand the entry on your forms page to see the link and copy buttons. You fill in the form, complete the CAPTCHA, and press submit. Then run `python fuck_data_brokers.py sent req-1a2b3c4d` with the reference you submitted.
 
 If a form demands a photo of your ID, close the tab. They sell personal data. They are not getting more of it from you.
 
@@ -141,7 +143,7 @@ Then say: *"Use fuck_data_brokers to get me deleted from data brokers."*
 
 Your AI will ask who you are, fetch the broker list, write the letters, read the replies you give it, and write the answers. It is told to ask you before sending anything, never to invent your details, never to send an ID, and never to click a link from a broker.
 
-If your AI has a browser, it can fill in a broker's form while you watch. You still do the CAPTCHA and press submit yourself.
+If your AI has a browser, it can fill in the form after you confirm the request reference and exact HTTPS address. You still do the CAPTCHA and press submit yourself.
 
 They used AI to build a file on you. Use AI to make them delete it.
 
