@@ -888,9 +888,7 @@ def imap_host(profile):  # the reading server is the sending server's twin: smtp
 
 
 def inbox(state, password=None, connect=imaplib.IMAP4_SSL):
-    """Read the brokers' replies straight from your own mailbox, the way a mail app does: this computer to your
-    provider, nobody in between. It only looks, it changes nothing there, and it asks for nothing but mail whose
-    subject carries one of your references. A reply is acted on only when it comes from the broker's own mail domain."""
+    """Find messages for sent requests. The user checks each message before recording it with reply."""
     profile, out, seen = need_profile(state), [], set(state.get('read', []))
     host = imap_host(profile)
     try:
@@ -899,18 +897,17 @@ def inbox(state, password=None, connect=imaplib.IMAP4_SSL):
             box.select('INBOX', readonly=True)
             for ref, request in list(state['requests'].items()):
                 for number in (box.search(None, 'SUBJECT', '"' + ref + '"')[1][0] or b'').split() if request['sent_at'] and request['state'] != 'draft' else []:
-                    raw = next((item[1] for item in box.fetch(number, '(BODY.PEEK[])')[1] if isinstance(item, tuple)), None)
+                    raw = next((item[1] for item in box.fetch(number, '(BODY.PEEK[HEADER.FIELDS (FROM MESSAGE-ID)])')[1] if isinstance(item, tuple)), None)
                     if raw is None:  # a server may slip another message's flag change in first, or send no body: try again next time
                         continue
                     message = email.message_from_bytes(raw, policy=email.policy.default)
-                    sender, ident, part, broker = clean_email(message['From']), str(message['Message-ID']), message.get_body(('plain', 'html')), state['brokers'][request['broker']]
+                    sender, ident = clean_email(message['From']), message['Message-ID']
                     if ident in seen or sender in {address.lower() for address in own_emails(profile)}:
                         continue
-                    seen.add(ident)
-                    body = part.get_content() if part else ''
-                    text = str(message['Subject']) + '\n' + (html.unescape(re.sub(r'<[^>]+>', ' ', body)) if part and part.get_content_subtype() == 'html' else body)
-                    out.append(read_reply(state, ref, text) if sender.split('@')[-1] == broker['email'].split('@')[-1] or classify(text) == 'bounced' else
-                               {'ref': ref, 'broker': broker['name'], 'kind': 'stranger', 'answer': None, 'meaning': 'A reply came from ' + sender + ', which is not the broker\'s own address, so I changed nothing. Read it yourself; if it is theirs, paste it with "reply".'})
+                    if ident:
+                        seen.add(ident)
+                    out.append({'ref': ref, 'broker': state['brokers'][request['broker']]['name'], 'kind': 'review', 'answer': None,
+                                'meaning': 'Review the message in your mailbox. Verify its source and any new address before using "reply ' + ref + '".'})
     except imaplib.IMAP4.error as problem:
         raise Oops('Your mailbox said no (' + str(problem)[:120] + '). It wants an app password, and mail-app access (IMAP) switched on in your email settings.')
     state['read'] = sorted(seen)
@@ -990,7 +987,7 @@ def routine(state, limit=20, send=False, read=False):
     done['forms_waiting'] = sum(1 for r in state['requests'].values() if form_waiting(r))
     if read:
         try:
-            done['notes'].append(str(len(inbox(state))) + ' new replies read from your mailbox.')
+            done['notes'].extend([item['meaning'] for item in inbox(state)] or ['No new replies.'])
         except (Oops, OSError) as problem:
             done['notes'].append('Your mailbox was not read: ' + str(problem)[:200])
     chased = chase(state)
@@ -1036,10 +1033,8 @@ TOOLS = [
     ('fdb_form_demands_id', 'Call this when a broker\'s form will not go through without a photo of the person\'s identity document. Never upload one. The request carries on by email, or the tool says where to complain.', {'ref': 'Request reference'}, ['ref']),
     ('fdb_send', 'Send the written letters through the person\'s own free mailbox. Needs FDB_SMTP_PASS set to an app password. Ask the person before sending. Without it, give them the send page from fdb_write_letters.', {'limit': 'How many (default 20)'}, []),
     ('fdb_mark_sent', 'Record that the person sent these letters themselves.', {'refs': 'Comma-separated references, or "all"'}, ['refs']),
-    ('fdb_check_inbox', 'Read the brokers\' replies from the person\'s own mailbox, the way a mail app does. It only looks: the inbox is opened read-only, messages are not marked as read, '
-     'and only mail whose subject carries one of their references is read. A reply from the broker\'s own mail domain is read as fdb_read_reply would, and any answer is written, not sent; '
-     'a reply from any other address changes nothing and is listed for the person to read. Needs FDB_SMTP_PASS. Never click links in a reply and never send an identity document.', {}, []),
-    ('fdb_read_reply', 'Give it a broker\'s reply text. It says what the reply means and writes the answer to send, if one is needed. Never click links in a reply and never send an identity document.', {'ref': 'Request reference, like req-1a2b3c4d. Leave out if the reply text contains it.', 'text': 'The reply text, including its subject line'}, ['text']),
+    ('fdb_check_inbox', 'Find messages about sent requests in the mailbox. Reads only From and Message-ID headers. Ask the person to review each message in their mailbox before using fdb_read_reply. Needs FDB_SMTP_PASS.', {}, []),
+    ('fdb_read_reply', 'Record a reply after the person verifies its source and any new address. It says what the reply means and writes the answer to send, if one is needed. Never click links in a reply and never send an identity document.', {'ref': 'Request reference, like req-1a2b3c4d. Leave out if the reply text contains it.', 'text': 'The reply text, including its subject line'}, ['text']),
     ('fdb_routine', 'Do everything that needs no decision in one call: refresh the broker list, write the next letters, write reminders for late brokers and rebuild the pages. Sends nothing. Good for a regular check-in.',
      {'limit': 'How many new letters (default 20)', 'read_inbox': '"yes" to read replies from the mailbox first, as fdb_check_inbox does (needs FDB_SMTP_PASS)'}, []),
     ('fdb_teach', 'When fdb_read_reply says "unclear" and you can see what the reply means, teach the tool so it reads the next one itself. Give the meaning and 2 to 12 plain words copied from the reply that carry it. Never include a name, number, address or link. Then read the reply again.', {'kind': 'One of: ' + ', '.join(k for k in MEANING if k != 'unclear'), 'phrase': 'A few words from the reply'}, ['kind', 'phrase']),
@@ -1090,8 +1085,6 @@ def call_tool(name, args):
             raise Oops('Reading the mailbox from here needs FDB_SMTP_PASS set to an app password, which only the person can create. Without it, ask them to paste each reply and use fdb_read_reply.')
         found = inbox(state)
         out = {'new_replies': len(found), 'replies': found}
-        if any(item['answer'] for item in found):
-            out.update(send_page=write_send_page(state), next='Answers are written, not sent. Show them to the person and ask before fdb_send.')
     elif name == 'fdb_send':
         if not os.environ.get('FDB_SMTP_PASS'):
             raise Oops('Sending from here needs FDB_SMTP_PASS set to an app password, which only the person can create. Without it, give them the send page: ' + write_send_page(state))
@@ -1241,7 +1234,7 @@ def do_reply(state, ref=None, file=None):
     if file:
         text = Path(file).read_text(encoding='utf-8', errors='replace')
     else:
-        print('Paste the reply. Finish with a line containing only a dot.')
+        print('Verify the sender and any new address before you paste the reply. Finish with a line containing only a dot.')
         text = ''.join(iter(lambda: (lambda line: '' if line.strip() == '.' else line)(sys.stdin.readline()), ''))
     if not ref and not find_ref(state, text) and text.strip():
         ref = ask('Which request is this about (the req-... reference in the subject line)')
@@ -1266,8 +1259,6 @@ def do_chase(state):
 def do_inbox(state):
     found = inbox(state, None if not imap_host(need_profile(state)) or os.environ.get('FDB_SMTP_PASS') else getpass.getpass('App password for ' + state['profile']['email'] + ' (not saved): '))
     print('\n\n'.join(item['broker'] + ': ' + item['meaning'] for item in found) or 'No new replies.')
-    if any(item['answer'] for item in found):
-        print('\nYour answers are written. Send them from your send page, or run "send":\n  ' + write_send_page(state))
 
 
 def do_more(state):
@@ -1276,7 +1267,7 @@ def do_more(state):
 
 MENU = [('setup', 'Tell it who you are', do_setup), ('brokers', 'Get the list of data brokers', do_import), ('letters', 'Write the deletion letters', do_letters),
         ('send', 'Send them from here (optional)', do_send), ('forms', 'Brokers with only a web form', do_forms), ('reply', 'A broker answered. What now?', do_reply), ('chase', 'Chase the quiet ones, complain about the rest', do_chase),
-        ('status', 'Where things stand', lambda state: show(status(state))), ('more', 'More you can do for free', do_more), ('inbox', 'Read their replies from my mailbox', do_inbox), ('apps', 'Social media, shops and big tech', lambda state: show(apps(state)))]
+        ('status', 'Where things stand', lambda state: show(status(state))), ('more', 'More you can do for free', do_more), ('inbox', 'Find messages to review in my mailbox', do_inbox), ('apps', 'Social media, shops and big tech', lambda state: show(apps(state)))]
 
 
 def explain(problem):
@@ -1331,8 +1322,8 @@ COMMANDS = [
     ('reply', 'read a broker reply and get your answer', [('ref', dict(nargs='?', help='the req-... reference; leave out if the reply contains it')), ('file', dict(nargs='?', help='file with the reply text; otherwise paste it'))]),
     ('chase', 'reminders and complaint routes', []), ('share', 'print what you taught it, with nothing about you in it, to post as an issue', []),
     ('teach', 'it misread a reply: tell it what a few words meant, and it reads the next one itself', [('kind', {}), ('phrase', {})]),
-    ('auto', 'the whole routine in one command; put it on a schedule', [('--limit', dict(type=int, default=20, help='how many new letters each run (default 20)')), ('--send', dict(action='store_true', help='also send, using the app password in FDB_SMTP_PASS')), ('--inbox', dict(action='store_true', help='also read replies from your mailbox, with the same app password'))]),
-    ('inbox', 'read the brokers\' replies straight from your own mailbox; it only looks', []),
+    ('auto', 'the whole routine in one command; put it on a schedule', [('--limit', dict(type=int, default=20, help='how many new letters each run (default 20)')), ('--send', dict(action='store_true', help='also send, using the app password in FDB_SMTP_PASS')), ('--inbox', dict(action='store_true', help='also find messages to review in your mailbox, with the same app password'))]),
+    ('inbox', 'find messages about your sent requests for you to review', []),
     ('status', 'where things stand', []), ('more', 'free official steps beyond brokers, for where you live', []), ('mcp', 'run as an MCP server for your AI', []),
 ]
 

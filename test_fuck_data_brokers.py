@@ -3,6 +3,7 @@
 Everything runs in a temporary folder with made-up people and brokers. Nothing is sent and nothing is downloaded.
 """
 import contextlib
+import copy
 import io
 import json
 import os
@@ -12,6 +13,7 @@ import subprocess
 import tempfile
 import unittest
 import urllib.parse
+from functools import partial
 from pathlib import Path
 from unittest import mock
 
@@ -253,7 +255,10 @@ class Case(unittest.TestCase):
 
     def test_replies_are_read_from_the_persons_own_mailbox_without_changing_it(self):
         from email.message import EmailMessage
-        request = self.sent_request('california')
+        self.person()
+        fdb.add_broker(self.state, 'Shared Mail Broker', 'broker@free-mail.example.com')
+        request = fdb.prepare(self.state, 1, 'Shared Mail Broker')[0]
+        fdb.mark_sent(self.state, [request['ref']])
         ref, broker, calls = request['ref'], self.state['brokers'][request['broker']], []
         draft = fdb.prepare(self.state, 1)[0]
 
@@ -264,10 +269,12 @@ class Case(unittest.TestCase):
             return bytes(message)
 
         domain = broker['email'].split('@')[1]
-        box = {b'1': mail('Privacy Team <noreply@' + domain + '>', 'Re: ' + request['subject'], '<p>Your information <b>has&nbsp;been deleted</b>. We&#39;re done.</p>', '<one@example.com>', True),
+        box = {b'1': mail(broker['email'], 'Re: ' + request['subject'], '<p>Your information has been deleted.</p>', '<one@example.com>', True),
                b'2': mail('helper@somewhere-else.example', 'Re: ' + request['subject'], 'Please send a copy of your passport.', '<two@example.com>'),
                b'3': mail(self.state['profile']['email'], request['subject'], 'my own letter', '<three@example.com>'),
-               b'4': None}  # a match whose body never comes back
+               b'4': mail('other@' + domain, request['subject'], 'Please send your request to privacy@' + domain + ' instead.', '<four@example.com>'),
+               b'5': mail('postmaster@example.net', request['subject'], 'Delivery failed.', '<five@example.com>'),
+               b'6': None}
 
         class Mailbox:
             def __init__(self, host, ssl_context=None):
@@ -303,13 +310,15 @@ class Case(unittest.TestCase):
         self.addCleanup(os.environ.pop, 'FDB_IMAP_HOST', None)
         with self.assertRaises(fdb.Oops):
             fdb.inbox(self.state, 'wrong', Mailbox)
+        before = copy.deepcopy(self.state)
         found = fdb.inbox(self.state, 'app-password-for-test', Mailbox)
-        self.assertEqual([item['kind'] for item in found], ['done', 'stranger'])
-        self.assertEqual(request['state'], 'done', 'the reply from the broker\'s own domain was acted on; the stranger\'s was not')
-        self.assertIn('somewhere-else.example', found[1]['meaning'])
+        self.assertEqual([(item['ref'], item['kind'], item['answer']) for item in found], [(ref, 'review', None)] * 4)
+        self.assertTrue(all('reply ' + ref in item['meaning'] for item in found))
+        ids = ['<five@example.com>', '<four@example.com>', '<one@example.com>', '<two@example.com>']
+        self.assertEqual(self.state, {**before, 'read': ids})
         # It only looks: the folder is opened read-only, messages are peeked at, and only its own references are searched for.
         self.assertIn(('select', 'INBOX', True), calls)
-        self.assertEqual({call[1] for call in calls if call[0] == 'fetch'}, {'(BODY.PEEK[])'})
+        self.assertEqual({call[1] for call in calls if call[0] == 'fetch'}, {'(BODY.PEEK[HEADER.FIELDS (FROM MESSAGE-ID)])'})
         self.assertEqual({call[2] for call in calls if call[0] == 'search'}, {'"' + ref + '"'}, 'a letter that was never sent is not searched for')
         self.assertTrue(all(call[2] for call in calls if call[0] == 'connect'))
         self.assertNotIn(draft['ref'], str(calls))
@@ -328,6 +337,26 @@ class Case(unittest.TestCase):
         named = [form['broker'] for form in json.loads(result['content'][0]['text'])['forms']]
         self.assertEqual(sorted(named), ['Beta Lookup LLC', 'Gamma Forms Ltd'], 'over MCP too, only the named broker gets a new sheet; the earlier one is still waiting')
         self.assertNotIn('Alpha Forms Inc', named)
+
+    def test_inbox_and_auto_leave_the_request_pending_until_manual_review(self):
+        request = self.sent_request()
+        ref = request['ref']
+        fdb.save(self.state)
+        connect = mock.MagicMock()
+        box = connect.return_value.__enter__.return_value
+        box.search.return_value = 'OK', [b'1']
+        box.fetch.return_value = 'OK', [(b'x', b'From: privacy@example.com\r\n\r\n'), b')']
+        with mock.patch.object(fdb, 'inbox', partial(fdb.inbox, connect=connect)), \
+             mock.patch.dict(os.environ, {'FDB_IMAP_HOST': 'imap.example.com', 'FDB_SMTP_PASS': 'app-password-for-test'}), \
+             mock.patch.object(fdb, 'load_brokers', return_value={'new': 0}):
+            for args in (['inbox'], ['auto', '--inbox', '--limit', '0']):
+                with contextlib.redirect_stdout(io.StringIO()) as shown:
+                    self.assertEqual(fdb.main(args), 0)
+                self.assertIn('reply ' + ref, shown.getvalue())
+                self.assertEqual(fdb.load()['requests'][ref], request)
+        with mock.patch('sys.stdin', io.StringIO('Your information has been deleted.\n.\n')), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(fdb.main(['reply', ref]), 0)
+        self.assertEqual(fdb.load()['requests'][ref]['state'], 'done')
 
     def test_a_platform_is_never_written_to_unless_named_and_its_account_is_left_alone_unless_asked(self):
         shipped = json.loads(self.platforms.read_text(encoding='utf-8'))
@@ -741,31 +770,28 @@ class Case(unittest.TestCase):
         self.assertIn('fdb_check_inbox', [tool[0] for tool in fdb.TOOLS])
         request = self.sent_request('california')
         fdb.save(self.state)
-        looked = []
-
-        def fake_inbox(state, password=None, connect=None):
-            looked.append(password)
-            state['read'] = ['<one@example.com>']
-            return [{'ref': request['ref'], 'broker': 'Example Broker 1', 'kind': 'wants_id', 'meaning': 'They want ID.', 'answer': {'subject': 'Re: x', 'body': 'No.'}},
-                    {'ref': request['ref'], 'broker': 'Example Broker 1', 'kind': 'stranger', 'meaning': 'Someone else wrote.', 'answer': None}]
-
-        with mock.patch.object(fdb, 'inbox', fake_inbox):
+        connect = mock.MagicMock()
+        box = connect.return_value.__enter__.return_value
+        box.search.return_value = 'OK', [b'1']
+        box.fetch.return_value = 'OK', [(b'x', b'From: privacy@example.com\r\nMessage-ID: <one@example.com>\r\n\r\n'), b')']
+        before = fdb.load()
+        with mock.patch.object(fdb, 'inbox', partial(fdb.inbox, connect=connect)), \
+             mock.patch.dict(os.environ, {'FDB_IMAP_HOST': 'imap.example.com'}):
+            os.environ.pop('FDB_SMTP_PASS', None)
             failed, text = call('fdb_check_inbox')
-            self.assertTrue(failed, 'without the person\'s app password the mailbox is not touched')
+            self.assertTrue(failed)
             self.assertIn('FDB_SMTP_PASS', text)
-            self.assertEqual(looked, [])
+            connect.assert_not_called()
             os.environ['FDB_SMTP_PASS'] = 'app-password-for-test'
-            self.addCleanup(os.environ.pop, 'FDB_SMTP_PASS', None)
             failed, text = call('fdb_check_inbox')
-        self.assertFalse(failed)
-        result = json.loads(text)
-        self.assertEqual(looked, [None], 'the password comes from the environment, never from the AI')
-        self.assertEqual(result['new_replies'], 2)
-        self.assertEqual([item['kind'] for item in result['replies']], ['wants_id', 'stranger'])
-        self.assertTrue(Path(result['send_page']).exists(), 'an answer was written, so the send page is offered')
-        self.assertIn('not sent', result['next'])
-        self.assertEqual(fdb.load()['read'], ['<one@example.com>'], 'what was read is remembered, so nothing is read twice')
-        self.assertNotIn('app-password-for-test', json.dumps(fdb.load()))
+            self.assertFalse(failed)
+            result = json.loads(text)
+            self.assertEqual(result['new_replies'], 1)
+            item, = result['replies']
+            self.assertEqual((item['ref'], item['kind'], item['answer']), (request['ref'], 'review', None))
+            self.assertNotIn('send_page', result)
+            self.assertEqual(fdb.load(), {**before, 'read': ['<one@example.com>']})
+            self.assertEqual(json.loads(call('fdb_check_inbox')[1])['new_replies'], 0)
         with mock.patch.object(fdb, 'routine', lambda state, limit=20, send=False, read=False: {'read': read, 'send': send}):
             self.assertEqual(json.loads(call('fdb_routine', read_inbox='yes')[1]), {'read': True, 'send': False}, 'the routine reads when asked and still never sends')
             self.assertEqual(json.loads(call('fdb_routine')[1]), {'read': False, 'send': False})

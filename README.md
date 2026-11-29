@@ -104,7 +104,7 @@ Run it once a week and the whole list is covered in a few months without you thi
 0 9 * * 1  python3 /path/to/fuck_data_brokers.py auto
 ```
 
-The one thing it cannot do for you is read your inbox. When a broker answers, paste the reply into `reply`.
+Run `inbox` or add `--inbox` to `auto` to find messages about your sent requests. Open each message in your mailbox. Verify who sent it and check any new address against the broker's published contact details. Use `reply` to record a message you have checked.
 
 ## When a broker says "use our form"
 
